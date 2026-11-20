@@ -65,6 +65,8 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 
 import mujoco
@@ -129,7 +131,8 @@ CFLIB_PORT_OFFSET = -100   # cflib port = firmware port + offset (19950 → 1985
 #   thrust [N]  = rpm2thrust[0] + rpm2thrust[1]*rpm + rpm2thrust[2]*rpm²
 #   torque [Nm] = rpm2torque[0] + rpm2torque[1]*rpm + rpm2torque[2]*rpm²
 #
-# tau: 1 / rotor_dyn_coef_simple  [s]
+# Motor time constants are the inverse response rates [s]. Models may specify
+# a separate spin-down rate.
 # pwm_thrust_full: thrust_max     [N/motor]
 # ---------------------------------------------------------------------------
 try:
@@ -173,15 +176,15 @@ def _load_motor_params() -> dict[str, MotorParams]:
     result = {}
     for name, p in all_params.items():
         rpm2thrust = tuple(p['rpm2thrust'])
-        tau = 1.0 / p['rotor_dyn_coef_simple']
+        rotor_rate = p['rotor_dyn_coef_simple']
         J = p['J']
         drag_matrix = np.array(p['drag_matrix'], dtype=np.float64)
         prop_inertia = float(p['prop_inertia'])
         result[name] = MotorParams(
             rpm2thrust=rpm2thrust,
             rpm2torque=tuple(p['rpm2torque']),
-            tau_up=tau,
-            tau_down=tau,
+            tau_up=1.0 / rotor_rate,
+            tau_down=1.0 / p.get('rotor_dyn_coef_simple_down', rotor_rate),
             pwm_thrust_full=p['thrust_max'],
             max_rpm=_max_rpm(rpm2thrust, p['thrust_max']),
             mass=p['mass'],
@@ -715,6 +718,10 @@ class DroneAgent:
             else:
                 self._prop_jnt_qposadr.append(-1)  # joint not in model
 
+        # Exact first-order response over one physics step, including steps longer than tau.
+        self._rpm_gain_up = -math.expm1(-dt / params.tau_up)
+        self._rpm_gain_down = -math.expm1(-dt / params.tau_down)
+
         # Motor state (tracked in RPM to match drone-models polynomial coefficients)
         self._rpm = np.zeros(4)
         self._rpm_ref = np.zeros(4)
@@ -856,8 +863,6 @@ class DroneAgent:
                 m0, m1, m2, m3 = struct.unpack_from('<HHHH', data, 1)
                 with self._motor_lock:
                     self._rpm_ref[:] = [self._pwm_to_rpm(p) for p in (m0, m1, m2, m3)]
-                    if sum(self._rpm_ref) > 0:
-                        print(f"RPM: {self._rpm_ref}")
             elif hdr == CRTP_HDR_LED and len(data) >= 5:
                 # LED RGB packet (SIM port, channel 1): [pos, R, G, B]
                 pos, r, g, b = data[1], data[2], data[3], data[4]
@@ -964,8 +969,8 @@ class DroneAgent:
 
         rpm_prev = self._rpm.copy()
         for i in range(4):
-            tau = p.tau_up if rpm_ref[i] >= self._rpm[i] else p.tau_down
-            self._rpm[i] += (rpm_ref[i] - self._rpm[i]) * self.dt / tau
+            gain = self._rpm_gain_up if rpm_ref[i] >= self._rpm[i] else self._rpm_gain_down
+            self._rpm[i] += (rpm_ref[i] - self._rpm[i]) * gain
             self._rpm[i] = np.clip(self._rpm[i], 0.0, p.max_rpm)
 
             rpm = self._rpm[i]
@@ -1383,6 +1388,39 @@ class CrazySimMuJoCo:
                     -0.005 * intensity,
                 ])
 
+    def _sync_viewer(self, viewer, physics_lock):
+        try:
+            with viewer.lock():
+                viewer.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+                viewer.cam.azimuth = 0.0
+                viewer.cam.elevation = -20.0
+                viewer.cam.distance = 3.0
+                viewer.cam.lookat[:] = [0.0, 0.0, 0.5]
+
+            last_wall = time.perf_counter()
+            last_sim = 0.0
+            while self._running and viewer.is_running():
+                frame_start = time.perf_counter()
+                # Wait for the renderer before taking the physics lock. The
+                # passive viewer only accesses the live model and data in sync().
+                with viewer.lock():
+                    with physics_lock:
+                        viewer.sync()
+                        sim_time = self.data.time
+                elapsed = time.perf_counter() - last_wall
+                if elapsed >= 1.0:
+                    viewer.set_texts((
+                        mujoco.mjtFontScale.mjFONTSCALE_150,
+                        mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
+                        f'RTF: {(sim_time - last_sim) / elapsed:.2f}x',
+                        f't={sim_time:.1f}s',
+                    ))
+                    last_wall += elapsed
+                    last_sim = sim_time
+                time.sleep(max(0.0, 1.0 / 60.0 - (time.perf_counter() - frame_start)))
+        finally:
+            self._running = False
+
     def run(self):
         # Handshake all agents (in parallel threads to avoid blocking)
         handshake_threads = []
@@ -1409,89 +1447,39 @@ class CrazySimMuJoCo:
             for agent in self.agents:
                 agent.send_sensor_data()
 
-        # Real-time factor tracking
-        _rtf_interval = 1.0  # seconds between RTF updates
-        _rtf_wall_start = time.perf_counter()
-        _rtf_sim_start = self.data.time
-        _rtf_value = 0.0
+        physics_lock = threading.Lock()
+        try:
+            viewer_context = nullcontext()
+            if self.visualize:
+                viewer_context = mujoco.viewer.launch_passive(
+                    self.model, self.data, show_left_ui=False, show_right_ui=False)
+            with viewer_context as viewer, ThreadPoolExecutor(max_workers=1) as pool:
+                display = None
+                if viewer is not None:
+                    display = pool.submit(self._sync_viewer, viewer, physics_lock)
+                try:
+                    deadline = time.perf_counter()
+                    while self._running:
+                        with physics_lock:
+                            _step_and_send()
 
-        def _update_rtf():
-            nonlocal _rtf_wall_start, _rtf_sim_start, _rtf_value
-            wall_now = time.perf_counter()
-            wall_dt = wall_now - _rtf_wall_start
-            if wall_dt >= _rtf_interval:
-                sim_dt = self.data.time - _rtf_sim_start
-                _rtf_value = sim_dt / wall_dt if wall_dt > 0 else 0.0
-                _rtf_wall_start = wall_now
-                _rtf_sim_start = self.data.time
-
-        if self.visualize:
-            _render_interval = 1.0 / 60.0  # 60 FPS render rate
-            with mujoco.viewer.launch_passive(self.model, self.data,
-                                              show_left_ui=False,
-                                              show_right_ui=False) as v:
-                # Force initial camera: look from behind drone toward +X.
-                _cam_init_frames = 5
-                _last_render = 0.0
-                _wall_start = time.perf_counter()
-                
-                while v.is_running() and self._running:
-                    wall_now = time.perf_counter()
-                    target_sim_time = wall_now - _wall_start
-                    
-                    # Calculate how many steps we need to take to catch up to real time
-                    steps_to_do = int((target_sim_time - self.data.time) / self.dt)
-                    steps_to_do = max(0, min(steps_to_do, 50)) # Cap at 50 steps per frame to avoid death spiral
-                    
-                    if steps_to_do > 0:
-                        with v.lock():
-                            for _ in range(steps_to_do):
-                                _step_and_send()
-                            if _cam_init_frames > 0:
-                                v.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-                                v.cam.azimuth = 0.0
-                                v.cam.elevation = -20.0
-                                v.cam.distance = 3.0
-                                v.cam.lookat[:] = [0.0, 0.0, 0.5]
-                                _cam_init_frames -= 1
-                    
-                    _update_rtf()
-                    if wall_now - _last_render >= _render_interval:
-                        v.set_texts((
-                            mujoco.mjtFontScale.mjFONTSCALE_150,
-                            mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT,
-                            f'RTF: {_rtf_value:.2f}x',
-                            f't={self.data.time:.1f}s',
-                        ))
-                        v.sync()
-                        _last_render = wall_now
-                        
-                    # Always yield CPU briefly to prevent starving network threads and firmware
-                    time.sleep(0.001)
+                        # The firmware runs on wall time. Recover short scheduling
+                        # delays without replaying an entire frame of stale IMU data.
+                        now = time.perf_counter()
+                        deadline = max(deadline + self.dt, now - 2 * self.dt)
+                        if now < deadline:
+                            time.sleep(deadline - now)
+                finally:
+                    self._running = False
+                    if display is not None:
+                        display.result()
+        except KeyboardInterrupt:
+            pass
+        finally:
             self._running = False
-        else:
-            _wall_start = time.perf_counter()
-            try:
-                while self._running:
-                    wall_now = time.perf_counter()
-                    target_sim_time = wall_now - _wall_start
-                    steps_to_do = int((target_sim_time - self.data.time) / self.dt)
-                    steps_to_do = max(0, min(steps_to_do, 100))
-                    
-                    for _ in range(steps_to_do):
-                        _step_and_send()
-                    
-                    _update_rtf()
-                    
-                    # Sleep a small chunk to yield CPU
-                    time.sleep(0.005)
-            except KeyboardInterrupt:
-                pass
-
-        self._running = False
-        for agent in self.agents:
-            agent.stop()
-        safe_print('[crazysim] Done.')
+            for agent in self.agents:
+                agent.stop()
+            safe_print('[crazysim] Done.')
 
 
 # ---------------------------------------------------------------------------

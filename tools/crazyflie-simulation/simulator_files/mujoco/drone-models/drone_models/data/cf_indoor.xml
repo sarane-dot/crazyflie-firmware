@@ -2,17 +2,15 @@
   <compiler inertiafromgeom="false" meshdir="assets" autolimits="true" />
 
   <asset>
-    <material name="black" rgba="0.102 0.102 0.102 1"/>
-    <material name="gray" rgba="0.3 0.3 0.3 1"/>
-    <material name="light-gray" rgba="0.7 0.7 0.7 1"/>
-    <material name="silver" rgba="0.898 0.898 0.898 1"/>
-    <material name="white" rgba="1 1 1 0.3"/>
-    <material name="gold" rgba="0.969 0.878 0.6 1"/>
+    <material name="frame" rgba="0.59216 0.66667 0.68235 1"/>
+    <material name="prop_gray" rgba="0.70196 0.70196 0.70196 1"/>
+    <material name="prop_light" rgba="0.89412 0.89412 0.89412 1"/>
     <!-- The LED materials are initially transparent and can be changed dynamically -->
     <material name="led_top" rgba="1.0 1.0 1.0 0.0"/>
     <material name="led_bot" rgba="1.0 1.0 1.0 0.0"/>
 
     <mesh name="base_link" file="indoor_drone/base_link.STL" scale="1 1 1"/>
+    <mesh name="motor" file="indoor_drone/motor.obj"/>
     <mesh name="prop_rr" file="indoor_drone/Link 1.STL" scale="1 1 1"/>
     <mesh name="prop_rl" file="indoor_drone/Link 2.STL" scale="1 1 1"/>
     <mesh name="prop_fl" file="indoor_drone/Link 3.STL" scale="1 1 1"/>
@@ -28,6 +26,9 @@
       <default class="collision">
         <geom group="3" condim="1" />
       </default>
+      <default class="prop_hinge">
+        <joint type="hinge" axis="0 -1 0" limited="false" damping="1e-6"/>
+      </default>
       <site group="5" />
     </default>
   </default>
@@ -37,8 +38,36 @@
       <site name="CoM" />
       <inertial pos="0.0 0.0 0.0" mass="0.13062" diaginertia="0.00025135 0.00045931 0.00022644" />
 
-      <!-- Meshes -->
-      <geom mesh="base_link" material="gray" class="visual" euler="90 0 0" />
+      <!-- The SolidWorks STL files share one assembly frame. Convert it to the
+           flight frame once. The four blade meshes retain their CAD offsets. -->
+      <body name="cad_assembly" euler="90 0 0">
+        <geom mesh="base_link" material="frame" class="visual" mass="0"/>
+        <!-- The export has three motor housings. Reuse the same motor at the fourth mount. -->
+        <geom mesh="motor" pos="0.06 0 -0.06" material="frame" class="visual" mass="0"/>
+
+        <!-- The hinge axes follow the CAD joints. CrazySim advances rotor0..3 from firmware RPM.
+             The small inertias are for the visual hinges; the flight model accounts for rotor dynamics. -->
+        <body name="prop0" pos="0.06 -0.017895 0.06">
+          <joint name="rotor0" class="prop_hinge"/>
+          <inertial pos="0 0 0" mass="1e-6" diaginertia="1e-9 1e-9 1e-9"/>
+          <geom mesh="prop_fr" pos="-0.06 0.017895 -0.06" material="prop_light" class="visual"/>
+        </body>
+        <body name="prop1" pos="-0.06 -0.017895 0.06">
+          <joint name="rotor1" class="prop_hinge"/>
+          <inertial pos="0 0 0" mass="1e-6" diaginertia="1e-9 1e-9 1e-9"/>
+          <geom mesh="prop_rr" pos="0.06 0.017895 -0.06" material="prop_gray" class="visual"/>
+        </body>
+        <body name="prop2" pos="-0.06 -0.017895 -0.06">
+          <joint name="rotor2" class="prop_hinge"/>
+          <inertial pos="0 0 0" mass="1e-6" diaginertia="1e-9 1e-9 1e-9"/>
+          <geom mesh="prop_rl" pos="0.06 0.017895 0.06" material="prop_light" class="visual"/>
+        </body>
+        <body name="prop3" pos="0.06 -0.017895 -0.06">
+          <joint name="rotor3" class="prop_hinge"/>
+          <inertial pos="0 0 0" mass="1e-6" diaginertia="1e-9 1e-9 1e-9"/>
+          <geom mesh="prop_fl" pos="-0.06 0.017895 0.06" material="prop_gray" class="visual"/>
+        </body>
+      </body>
       
       <!-- No led_bot/led_top for indoor drone, but crazysim expects them or doesn't care. -->
       <!-- We will just add them inside the body so it doesn't crash -->
@@ -49,28 +78,12 @@
       <geom  name="col_sphere" type="sphere" size="0.07" pos="0 0 0.005" class="collision" contype="1" conaffinity="1" />
       <geom  name="col_box" type="box" size="0.06 0.06 0.02" class="collision" rgba="0.5 0.5 0.5 0" contype="0" conaffinity="0" />
 
-      <!-- Motors and Propellers (Hardware Numbering) -->
-      <!-- motor0: M1 (Front Right) -->
-      <site name="motor0" pos="0.059 -0.06 0.0" />
-      <body name="prop0" pos="0.059 -0.06 -0.017895">
-        <geom mesh="prop_fr" material="black" class="visual" euler="90 0 0"/>
-      </body>
-      <!-- motor1: M2 (Rear Right) -->
-      <site name="motor1" pos="-0.060 -0.06 0.0" />
-      <body name="prop1" pos="-0.060 -0.06 -0.017895">
-        <geom mesh="prop_rr" material="black" class="visual" euler="90 0 0"/>
-      </body>
-      <!-- motor2: M3 (Rear Left) -->
-      <site name="motor2" pos="-0.059 0.06 0.0" />
-      <body name="prop2" pos="-0.059 0.06 -0.017895">
-        <geom mesh="prop_rl" material="black" class="visual" euler="90 0 0"/>
-      </body>
-      <!-- motor3: M4 (Front Left) -->
-      <site name="motor3" pos="0.06 0.06 0.0" />
-      <body name="prop3" pos="0.06 0.06 -0.017895">
-        <geom mesh="prop_fl" material="black" class="visual" euler="90 0 0"/>
-      </body>
-      
+      <!-- Firmware M1..M4 thrust sites, at the propeller hubs in the flight frame. -->
+      <site name="motor0" pos="0.06 -0.06 -0.017895"/>
+      <site name="motor1" pos="-0.06 -0.06 -0.017895"/>
+      <site name="motor2" pos="-0.06 0.06 -0.017895"/>
+      <site name="motor3" pos="0.06 0.06 -0.017895"/>
+
       <!-- Cameras -->
       <camera name="track_cam" pos="-1 0 .5" xyaxes="0 -1 0 1 0 2" mode="trackcom" />
       <camera name="fpv_cam" pos="0.03 0 0" euler="0 -90 -90" fovy="70" resolution="640 480" />

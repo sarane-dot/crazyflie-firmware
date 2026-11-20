@@ -164,7 +164,9 @@ rpm2thrust = [0.0, 0.0, 4.93e-10]
 rpm2torque = [0.0, 0.0, 2.94e-12] 
 thrust2torque = 0.005964552
 rotor_dyn_coef = [ 7.355623702172756, 0.0, 0.0, 0.00024443862952110715]
-rotor_dyn_coef_simple = 6.886705423469015
+# Inverse of the indoor Gazebo motor time constants (12.5 ms up, 25 ms down).
+rotor_dyn_coef_simple = 80.0
+rotor_dyn_coef_simple_down = 40.0
 thrust_dyn_coef = 6.8932095506763345
 mixing_matrix = [
     [-1.0, -1.0,  1.0,  1.0],
