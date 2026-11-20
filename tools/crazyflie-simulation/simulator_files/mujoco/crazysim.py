@@ -1291,6 +1291,7 @@ class CrazySimMuJoCo:
         self.host = host
         self.visualize = visualize
         self.dt = timestep
+        self.spawn_positions = spawn_positions
         self.num_agents = len(spawn_positions)
         self._downwash = downwash
         self._flowdeck = flowdeck
@@ -1396,6 +1397,13 @@ class CrazySimMuJoCo:
                 viewer.cam.elevation = -20.0
                 viewer.cam.distance = 3.0
                 viewer.cam.lookat[:] = [0.0, 0.0, 0.5]
+                if self.num_agents > 1:
+                    # Look across the grid so drones at different X positions are visible.
+                    positions = np.asarray(self.spawn_positions)
+                    center = (positions.min(axis=0) + positions.max(axis=0)) / 2
+                    viewer.cam.lookat[:] = [*center, 0.7]
+                    viewer.cam.azimuth = 90.0
+                    viewer.cam.distance = max(3.0, 1.0 + 2.0 * np.ptp(positions, axis=0).max())
 
             last_wall = time.perf_counter()
             last_sim = 0.0
