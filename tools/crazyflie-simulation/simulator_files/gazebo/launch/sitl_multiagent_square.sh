@@ -3,6 +3,14 @@ set -e
 children=()
 cleanup() {
     for pid in "${children[@]}"; do kill "$pid" 2>/dev/null || true; done
+    # Gazebo can keep running after TERM. Bound shutdown to this launch's children.
+    if (( ${#children[@]} )); then
+        for attempt in {1..30}; do
+            [[ -n $(jobs -pr) ]] || break
+            sleep 0.1
+        done
+        kill -KILL "${children[@]}" 2>/dev/null || true
+    fi
     wait || true
 }
 trap cleanup EXIT
@@ -71,7 +79,7 @@ gz sim -s -r ${src_path}/tools/crazyflie-simulation/simulator_files/gazebo/world
 server_pid=$!
 children+=("$server_pid")
 deadline=$((SECONDS + 30))
-until timeout 2 gz service -l | grep -Fxq "/world/$world/create"; do
+until timeout 8 gz service -l | grep -Fxq "/world/$world/create"; do
     if ! kill -0 "$server_pid" 2>/dev/null || (( SECONDS >= deadline )); then
         echo "Gazebo world $world did not provide its create service." >&2
         exit 1
