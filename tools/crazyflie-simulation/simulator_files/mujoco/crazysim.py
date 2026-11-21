@@ -763,8 +763,9 @@ class DroneAgent:
         self._baro_acc = 0.0
         # Range accumulator
         self._range_acc = 0.0
-        # Geom group mask for raycasting (include all groups)
+        # Sensor rays use scene and collision geometry.
         self._ray_geomgroup = np.ones(6, dtype=np.uint8)
+        self._ray_geomgroup[2] = 0  # Ignore visual-only CAD meshes on child bodies.
 
         # UDP socket (firmware)
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -954,7 +955,8 @@ class DroneAgent:
         pr = self._params.prop_radius
         if z < 0 or z > 4.0 * pr:
             return 1.0
-        ratio = pr / (4.0 * max(z, 0.005))
+        # Saturate below half a rotor radius, where the far-field model breaks down.
+        ratio = pr / (4.0 * max(z, 0.5 * pr))
         return 1.0 / (1.0 - ratio * ratio)
 
     def update_motors(self):
@@ -1000,13 +1002,14 @@ class DroneAgent:
         Only active when motors are spinning (any RPM > 0) to avoid
         spurious forces from ground contact velocity noise.
         """
+        adr = self._qvel_adr
+        self.data.qfrc_applied[adr:adr + 6] = 0.0
         # Skip when motors are off — ground contact velocity creates artifacts
         if np.all(self._rpm < 1.0):
             return
 
         p = self._params
         bid = self._body_id
-        adr = self._qvel_adr
 
         # Body rotation matrix (3×3, body-to-world) and velocity from free joint
         R = self.data.xmat[bid].reshape(3, 3)
@@ -1134,6 +1137,7 @@ class DroneAgent:
         # Firmware-side stdDev stays at 2.0 to match real hardware tuning.
         dpixelx += np.random.normal(0, 0.5)
         dpixely += np.random.normal(0, 0.5)
+        return dpixelx, dpixely, dt
 
     def _safe_sendto(self, data: bytes, addr: tuple):
         try:
@@ -1329,6 +1333,7 @@ class CrazySimMuJoCo:
         self.model = _build_spec_multi_safe(model_path, spawn_positions, params)
         self.model.opt.timestep = self.dt
         self.data = mujoco.MjData(self.model)
+        mujoco.mj_forward(self.model, self.data)  # Initialize transforms before the first ray cast.
 
         # Create per-drone agents
         self.agents: list[DroneAgent] = []
